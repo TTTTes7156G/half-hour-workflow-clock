@@ -1,0 +1,91 @@
+name: Half-hour workflow clock
+run-name: >-
+  ${{ inputs.at && format('Clock {0}', inputs.at)
+      || (inputs.operation == 'wait-test' && inputs.hold == 'half-hour') && 'Wait rule verification'
+      || inputs.operation || 'Clock maintenance' }}
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 'Verify the connection, start the clock, or test the wait rule'
+        type: choice
+        options: [verify, start, wait-test, tick]
+        default: verify
+      at:
+        description: 'UTC time assigned by the clock'
+        type: string
+        required: false
+      hold:
+        description: 'Wait rule assigned by the clock'
+        type: choice
+        options: [immediate, half-hour, overnight]
+        default: immediate
+  schedule:
+    # Repairs a stopped chain when a native schedule event arrives.
+    - cron: '18 23,3,7,11 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('clock-{0}', inputs.at || inputs.operation || github.event_name) }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.event_name == 'push' && github.event.repository.fork == false
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest -v
+
+  clock:
+    if: >-
+      github.event.repository.fork == false && github.ref == 'refs/heads/main' &&
+      (github.actor == github.repository_owner || github.actor == 'github-actions[bot]') &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.CLOCK_ENABLED == 'true'))
+    permissions:
+      actions: write
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    environment:
+      name: ${{ inputs.hold || 'immediate' }}
+    outputs:
+      mode: ${{ steps.clock.outputs.mode }}
+      at: ${{ steps.clock.outputs.at }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: clock
+        run: python3 -B clock.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOCK_OPERATION: ${{ inputs.operation || 'start' }}
+          CLOCK_HOLD: ${{ inputs.hold || 'immediate' }}
+          CLOCK_AT: ${{ inputs.at }}
+          CLOCK_ENABLED: ${{ vars.CLOCK_ENABLED }}
+
+  deliver:
+    needs: clock
+    if: needs.clock.outputs.mode != ''
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    environment: connection
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -B clock.py
+        env:
+          CLOCK_DELIVERY: ${{ needs.clock.outputs.mode }}
+          CLOCK_AT: ${{ needs.clock.outputs.at }}
+          CLOCK_TARGET: ${{ secrets.CLOCK_TARGET }}
+          CLOCK_TARGET_TOKEN: ${{ secrets.CLOCK_TARGET_TOKEN }}
